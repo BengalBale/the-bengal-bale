@@ -1274,9 +1274,6 @@
 
       <div class="p-3 rounded-xl bg-creamLight border border-olive/15 text-[11px] text-charcoal/75 space-y-1.5">
         <p>Authorized store staff only • 30-minute inactivity auto-lock active.</p>
-                <button type="button" onclick="resetAdminCredentials()" class="text-[10px] font-bold text-olive underline hover:text-goldDark">
-          ↻ Forgot / Locked Out? Reset Default Owner &amp; Mod Login
-        </button>
       </div>
     </div>
   </div>
@@ -2115,6 +2112,7 @@
           <!-- Owner Master Credentials -->
           <form onsubmit="updateOwnerCredentials(event)" class="p-4 sm:p-5 rounded-2xl bg-creamLight border border-olive/20 space-y-3 text-xs">
             <h4 class="font-serif text-lg font-bold text-olive">Owner Master Login Credentials (SHA-256 Hashed)</h4>
+            <p class="text-[11px] text-charcoal/70 mt-1">Ei phone e save hoy. Onno device e config.js er login cholbe.</p>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
               <div>
                 <label class="font-bold text-olive block mb-1">Owner Username</label>
@@ -2425,7 +2423,7 @@ function getStoredAdminSecretKey() {
       const localISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(String(TBB_CFG.countdownTarget || '')) ? TBB_CFG.countdownTarget : '2026-11-27T20:00';
       return {
         categories: JSON.parse(JSON.stringify(DEFAULT_CATEGORIES)),
-        products: JSON.parse(JSON.stringify(DEFAULT_PRODUCTS)),
+        products: DEFAULT_CLOUD_WEBHOOK_URL ? [] : JSON.parse(JSON.stringify(DEFAULT_PRODUCTS)),
         orders: JSON.parse(JSON.stringify(DEFAULT_ORDERS)),
         coupons: JSON.parse(JSON.stringify(DEFAULT_COUPONS)),
         reviews: JSON.parse(JSON.stringify(DEFAULT_REVIEWS)),
@@ -2576,7 +2574,7 @@ function getStoredAdminSecretKey() {
               autoSync: (parsed.cloudSync && typeof parsed.cloudSync.autoSync === 'boolean') ? parsed.cloudSync.autoSync : Boolean(DEFAULT_CLOUD_WEBHOOK_URL)
             },
             branding: { ...def.branding, ...(parsed.branding || {}) },
-            auth: def.auth
+            auth: (parsed.auth && parsed.auth.localCreds === true) ? { ...def.auth, ...parsed.auth } : def.auth
           };
         }
         const vipRaw = localStorage.getItem(VIP_PHONES_KEY);
@@ -2603,12 +2601,12 @@ function getStoredAdminSecretKey() {
     }
 
     let autoCloudPushTimer = null;
-    function savePersistedState() {
+    function savePersistedState(skipCloudPush) {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(storeState));
         localStorage.setItem(VIP_PHONES_KEY, JSON.stringify(vipPhones));
         saveCustomerSessionLists();
-        if (typeof currentSession !== 'undefined' && currentSession && storeState.cloudSync?.autoSync && (storeState.cloudSync?.webhookUrl || DEFAULT_CLOUD_WEBHOOK_URL || '').trim()) {
+        if (!skipCloudPush && typeof currentSession !== 'undefined' && currentSession && storeState.cloudSync?.autoSync && (storeState.cloudSync?.webhookUrl || DEFAULT_CLOUD_WEBHOOK_URL || '').trim()) {
           clearTimeout(autoCloudPushTimer);
           autoCloudPushTimer = setTimeout(() => {
             if (typeof syncWithCloudWebhook === 'function') syncWithCloudWebhook('push', true);
@@ -6154,6 +6152,7 @@ if (keyEl) keyEl.value = getStoredAdminSecretKey();
       }
 
       storeState.auth.ownerUser = userInput;
+      storeState.auth.localCreds = true;
 
       // শুধুমাত্র নতুন পাসওয়ার্ড লিখলেই পাসওয়ার্ড আপডেট হবে, ফাঁকা রাখলে আগেরটাই থাকবে
       if (passInput.length > 0) {
@@ -6183,6 +6182,7 @@ if (keyEl) keyEl.value = getStoredAdminSecretKey();
         return;
       }
       const passHash = await hashSecret(pass);
+      storeState.auth.localCreds = true;
       storeState.auth.moderators.push({
         id: Date.now(),
         name,
@@ -6207,6 +6207,7 @@ if (keyEl) keyEl.value = getStoredAdminSecretKey();
     function toggleModeratorPermission(modId, permKey) {
       const mod = storeState.auth.moderators.find(m => m.id === modId);
       if (!mod) return;
+      storeState.auth.localCreds = true;
       mod.perms[permKey] = !mod.perms[permKey];
       logStaffActivity(`Updated permission "${permKey}" for @${mod.user}`);
       savePersistedState();
@@ -6217,6 +6218,7 @@ if (keyEl) keyEl.value = getStoredAdminSecretKey();
     function toggleModeratorActive(modId) {
       const mod = storeState.auth.moderators.find(m => m.id === modId);
       if (!mod) return;
+      storeState.auth.localCreds = true;
       mod.active = mod.active === false ? true : false;
       logStaffActivity(`${mod.active ? 'Enabled' : 'Disabled'} Moderator @${mod.user}`);
       savePersistedState();
@@ -6261,6 +6263,7 @@ if (keyEl) keyEl.value = getStoredAdminSecretKey();
     function deleteModeratorAccount(modId) {
       if (!confirm('Ei moderator account delete korben?')) return;
       const target = (storeState.auth.moderators || []).find(m => m.id === modId);
+      storeState.auth.localCreds = true;
       storeState.auth.moderators = storeState.auth.moderators.filter(m => m.id !== modId);
       logStaffActivity(`Deleted moderator account${target ? ' @' + target.user : ''}`);
       savePersistedState();
@@ -6387,7 +6390,14 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
   }
   if (mode === 'push' && !currentSession) return;
   if (mode === 'push' && !cloudAdminPulled) {
-    if (!silent) showToast('Age Admin Secret Key diye Cloud Pull/Sync korun, tarpor Push hobe (overwrite thekate).', 'error');
+    if (!silent) {
+      showToast('Age Admin Secret Key diye Cloud Pull/Sync korun, tarpor Push hobe (overwrite thekate).', 'error');
+    } else if (!window.__noPullWarnTimer) {
+      window.__noPullWarnTimer = setTimeout(() => {
+        window.__noPullWarnTimer = null;
+        if (!cloudAdminPulled && currentSession) showToast('⚠ Cloud sync bondho: Cloud tab e sothik Admin Secret Key diye Pull korun, nahole delete/edit cloud e save hobe na.', 'error');
+      }, 6000);
+    }
     return;
   }
 
@@ -6432,7 +6442,7 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
       if (adminKey) cloudAdminPulled = true;
       const incoming = (remote && remote.state) ? remote.state : remote;
 
-      if (incoming && Array.isArray(incoming.products) && incoming.products.length > 0) {
+      if (incoming && Array.isArray(incoming.products) && (incoming.products.length > 0 || incoming.initialized === true)) {
         const localCost = new Map((storeState.products || []).map(p => [p.id, p.costPrice]));
         storeState.products = incoming.products.map(p => ({
           ...p,
@@ -6471,7 +6481,7 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
         storeState.restockRequests = incoming.restockRequests;
       }
 
-      savePersistedState();
+      savePersistedState(true);
       renderCategoryTabs();
       renderProducts();
       renderApprovedReviews();
@@ -6500,7 +6510,7 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
 
     if (!storeState.cloudSync) storeState.cloudSync = {};
     storeState.cloudSync.lastSyncedAt = new Date().toISOString();
-    savePersistedState();
+    savePersistedState(true);
     if (document.getElementById('cloud-sync-status-badge') && typeof populateStaffAdminForms === 'function') {
       populateStaffAdminForms();
     }
