@@ -446,7 +446,7 @@
         <div class="p-5 rounded-2xl bg-creamLight border border-olive/15 shadow-sm space-y-1.5">
           <span class="text-[10px] font-bold uppercase tracking-widest text-goldDark">STEP 03</span>
           <h3 class="font-serif text-lg font-bold text-olive">WhatsApp or COD</h3>
-          <p class="text-xs text-charcoal/75 leading-relaxed">1-click WhatsApp order or instant Cash on Delivery with PNG receipt.</p>
+          <p class="text-xs text-charcoal/75 leading-relaxed">Order on the website (delivery advance + Cash on Delivery) or message us on WhatsApp.</p>
         </div>
       </div>
     </div>
@@ -2145,7 +2145,7 @@
                 </div>
                 <div>
                   <label class="font-bold text-olive block mb-1">Login Password *</label>
-                  <input type="text" id="new-mod-pass" required placeholder="e.g. 5678" class="w-full px-3 py-2 rounded-xl bg-creamLight border border-olive/20" />
+                  <input type="text" id="new-mod-pass" required placeholder="8+ okkhor" minlength="8" class="w-full px-3 py-2 rounded-xl bg-creamLight border border-olive/20" />
                 </div>
               </div>
               <div class="flex flex-wrap gap-4 pt-1">
@@ -2211,6 +2211,7 @@ const ADMIN_SECRET_STORAGE_KEY = 'tbb_admin_secret_key_v1';
     if (!OWNER_USER || !OWNER_PASS_HASH) console.warn('config.js: ownerUser / ownerPassHash set kora nai — staff login bondho.');
 
 function getStoredAdminSecretKey() {
+  if (currentSession && currentSession.role === 'moderator') return currentSession.token ? 'S:' + currentSession.token : '';
   return (localStorage.getItem(ADMIN_SECRET_STORAGE_KEY) || '').trim();
 }
 
@@ -2397,7 +2398,7 @@ function getStoredAdminSecretKey() {
 
     const DEFAULT_COUPONS = [
       { code: 'WINTER10', type: 'percent', value: 10, minItems: 2, active: true },
-      { code: 'BALE200', type: 'flat', value: 200, minItems: 1, active: true }
+      { code: 'BALE200', type: 'flat', value: 200, minItems: 1, active: false }
     ];
 
     const DEFAULT_CATEGORIES = [
@@ -2468,9 +2469,9 @@ function getStoredAdminSecretKey() {
           igHandle: '@thebengalbale / @bengalbale.bd',
           shopLocation: 'DHAKA, BANGLADESH',
           marqueeText: 'GRAND OFFICIALLY OPEN • আমরা এখন উন্মুক্ত — WINTER DROP 01 LIVE NOW! ✦ WINTER COMBO: ORDER ANY 2 WINTER JACKETS OR SWEATERS FOR FREE NATIONWIDE DELIVERY! ✦ GENUINE EXPORT SURPLUS & HANDPICKED CURATED THRIFT ✦ NATIONWIDE COD (ঢাকা ৳70 • সারাদেশ ৳130)',
-          noticeVisible: true,
+          noticeVisible: false,
           noticeText: '✦ Winter Drop 02 (Vintage Corduroy & Suede Jackets) arriving this Friday at 8:00 PM! Pre-book via WhatsApp.',
-          countdownEnabled: true,
+          countdownEnabled: false,
           countdownTitle: 'Winter Drop 02: Vintage Corduroy & Suede',
           countdownTarget: localISO,
           flashDealEnabled: true,
@@ -3984,9 +3985,11 @@ function getStoredAdminSecretKey() {
       showToast(`Copied ${kind.toUpperCase()} number: ${num}`);
     }
 
+    let orderInFlight = false;
+    let lastAttempt = { key: '', id: '' };
     async function submitWebsiteOrder(e) {
       e.preventDefault();
-      if (bag.length === 0) return;
+      if (bag.length === 0 || orderInFlight) return;
 
       // Live cloud stock check before confirming 1-of-1 thrift items
       const cloudUrl = (storeState.cloudSync?.webhookUrl || DEFAULT_CLOUD_WEBHOOK_URL || '').trim();
@@ -4074,11 +4077,10 @@ function getStoredAdminSecretKey() {
         paymentInfo = { mode: 'advance_delivery', provider, senderPhone: senderDigits, trxId, advancePaid: totals.advancePaid };
       }
 
-      let orderId;
-      const existingOrderIds = new Set((storeState.orders || []).map(order => String(order.id)));
-      do {
-        orderId = 'TBB-' + Math.floor(100000 + Math.random() * 900000);
-      } while (existingOrderIds.has(orderId));
+      // same bag + phone => same ID, so a retry after a bad network never creates a second order
+      const attemptKey = custDigits + ':' + bag.map(i => i.id).join(',');
+      if (lastAttempt.key !== attemptKey) lastAttempt = { key: attemptKey, id: 'TBB-' + Math.floor(100000 + Math.random() * 900000) };
+      const orderId = lastAttempt.id;
       const nowStr = new Date().toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
       const newOrder = {
@@ -4109,6 +4111,26 @@ function getStoredAdminSecretKey() {
         statusHistory: [{ status: 'Pending', at: nowStr }]
       };
 
+      if (cloudUrl) {
+        const btn = e.target.querySelector('button[type="submit"]');
+        const label = btn ? btn.textContent : '';
+        orderInFlight = true;
+        if (btn) { btn.disabled = true; btn.textContent = 'অর্ডার পাঠানো হচ্ছে...'; }
+        const reply = await callStore('new_order', { order: newOrder });
+        orderInFlight = false;
+        if (btn) { btn.disabled = false; btn.textContent = label; }
+        if (!reply || reply.ok !== true || reply.accepted !== true) {
+          if (reply && reply.reason === 'sold') {
+            await syncWithCloudWebhook('pull', true);
+            showToast('দুঃখিত, একটি আইটেম বিক্রি হয়ে গেছে। অর্ডার হয়নি। টাকা পাঠিয়ে থাকলে WhatsApp করুন।', 'error');
+          } else {
+            showToast('অর্ডার নিশ্চিত হয়নি। আবার Confirm চাপুন, বা WhatsApp-এ যোগাযোগ করুন।', 'error');
+          }
+          return;
+        }
+        if (reply.order) Object.assign(newOrder, reply.order); // server totals are the real ones
+      }
+
       bag.forEach(orderedItem => {
         const prod = storeState.products.find(p => p.id === orderedItem.id);
         if (prod) prod.soldOut = true;
@@ -4116,11 +4138,8 @@ function getStoredAdminSecretKey() {
 
       lastCustomerMutationAt = Date.now();
       storeState.orders.unshift(newOrder);
-      savePersistedState();
-      pushAtomicCloudEvent('new_order', {
-        order: newOrder,
-        soldProductIds: newOrder.items.map(i => i.id)
-      });
+      lastAttempt = { key: '', id: '' };
+      savePersistedState(true);
 
       bag = [];
       appliedCouponCode = '';
@@ -4456,83 +4475,14 @@ function getStoredAdminSecretKey() {
       }
 
       const totals = calculateBagTotals();
-
-      let orderId;
-      const existingOrderIds = new Set((storeState.orders || []).map(o => String(o.id)));
-      do {
-        orderId = 'TBB-WA-' + Math.floor(100000 + Math.random() * 900000);
-      } while (existingOrderIds.has(orderId));
-
-      const nowStr = new Date().toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-      const newWaOrder = {
-        id: orderId,
-        timestamp: Date.now(),
-        date: nowStr,
-        customerName: name,
-        phone: custDigits,
-        address,
-        deliveryNote: note ? `[WhatsApp Order] ${note}` : '[WhatsApp Order]',
-        zone: totals.zone,
-        items: bag.map(i => ({
-          id: i.id,
-          code: i.code,
-          name: i.name,
-          category: i.category,
-          price: Number(i.price),
-          costPrice: 0
-        })),
-        subtotal: totals.subtotal,
-        discount: totals.discount,
-        promoUsed: appliedCouponCode,
-        deliveryFee: totals.deliveryFee,
-        advancePaid: 0,
-        paymentInfo: {
-          mode: totals.paymentMode === 'advance_delivery' && totals.requiredAdvanceAmount > 0 ? 'whatsapp_pending_advance' : 'whatsapp_cod',
-          provider: 'WhatsApp',
-          senderPhone: custDigits,
-          trxId: '',
-          advancePaid: 0,
-          expectedAdvance: totals.paymentMode === 'advance_delivery' ? totals.requiredAdvanceAmount : 0
-        },
-                grandTotal: totals.totalOrderValue,
-        status: 'Pending',
-        statusHistory: [{ status: 'Pending (WhatsApp)', at: nowStr }]
-      };
-
       const lines = bag.map(i => `• [${i.code}] ${i.name} (${i.fit}) - ৳${i.price}`).join('\n');
-      bag.forEach(orderedItem => {
-        const prod = storeState.products.find(p => p.id === orderedItem.id);
-        if (prod) prod.soldOut = true;
-      });
-
-      lastCustomerMutationAt = Date.now();
-      storeState.orders.unshift(newWaOrder);
-      savePersistedState();
-      pushAtomicCloudEvent('new_order', {
-        order: newWaOrder,
-        soldProductIds: newWaOrder.items.map(i => i.id)
-      });
-
-      const discLine = totals.discount > 0 ? `\nDiscount${appliedCouponCode ? ' (' + appliedCouponCode + ')' : ''}: -৳${totals.discount}` : '';
-      const advLine = totals.requiredAdvanceAmount > 0 && totals.paymentMode === 'advance_delivery'
-        ? `\nRequired Advance (bKash/Nagad): ৳${totals.requiredAdvanceAmount} (Due on Delivery: ৳${Math.max(0, newWaOrder.grandTotal - totals.requiredAdvanceAmount)})`
-        : '';
-      const msg = encodeURIComponent(`Assalamu Alaikum ${storeState.branding.brandTitle || 'THE BENGAL BALE'}! I have locked my order (${orderId}):\n\n${lines}\n\nSubtotal: ৳${totals.subtotal}${discLine}\nDelivery: ${totals.freeDelivery ? 'FREE (৳0 - Winter Combo)' : '৳' + totals.deliveryFee}\nTotal Payable: ৳${newWaOrder.grandTotal}${advLine}\n\nName: ${name}\nPhone: ${custDigits}\nAddress: ${address}${note ? '\nNote: ' + note : ''}`);
-
-      bag = [];
-      appliedCouponCode = '';
-      try { sessionStorage.removeItem('tbb_applied_coupon'); } catch (err) {}
-      saveCustomerSessionLists();
-      document.getElementById('bag-checkout-form')?.reset();
-      toggleBagDrawer(false);
-      updateBagUI();
-      renderProducts();
-
-      showToast(`Order ${orderId} locked! Opening WhatsApp...`);
-      showOrderReceiptModal(newWaOrder);
+      const discLine = totals.discount > 0 ? `\nDiscount: -৳${totals.discount}` : '';
+      const advLine = totals.advancePaid > 0 ? `\nAdvance (bKash/Nagad): ৳${totals.advancePaid}` : '';
+      const msg = encodeURIComponent(`Assalamu Alaikum ${storeState.branding.brandTitle || 'THE BENGAL BALE'}! I want to order:\n\n${lines}\n\nSubtotal: ৳${totals.subtotal}${discLine}\nDelivery: ৳${totals.deliveryFee}\nTotal: ৳${totals.totalOrderValue}${advLine}\n\nName: ${name}\nPhone: ${custDigits}\nAddress: ${address}${note ? '\nNote: ' + note : ''}`);
       const waUrl = `https://wa.me/${getActiveWhatsAppNumber()}?text=${msg}`;
       const waWin = window.open(waUrl, '_blank');
       if (!waWin) window.location.href = waUrl;
+      showToast('WhatsApp-এ মেসেজটি Send করুন। আমরা কনফার্ম করার আগে আইটেম হোল্ড হবে না।');
     }
 
     function askProductOnWhatsApp(id) {
@@ -4551,7 +4501,7 @@ function getStoredAdminSecretKey() {
       openModal('order-tracker-modal');
     }
 
-    function searchOrderStatus() {
+    async function searchOrderStatus() {
       const q = (document.getElementById('tracker-query-input').value || '').trim().toLowerCase();
       const box = document.getElementById('tracker-result-box');
       const qPhone = (document.getElementById('tracker-phone-input')?.value || '').replace(/\D/g, '');
@@ -4559,7 +4509,16 @@ function getStoredAdminSecretKey() {
         box.innerHTML = '<p class="text-xs text-red-700 font-semibold">Order ID ebong order-e deoa mobile number — dutoi din.</p>';
         return;
       }
-      const matches = storeState.orders.filter(o => String(o.id).toLowerCase() === q && String(o.phone || '').replace(/\D/g, '') === qPhone);
+      let matches = storeState.orders.filter(o => String(o.id).toLowerCase() === q && String(o.phone || '').replace(/\D/g, '') === qPhone);
+      if (DEFAULT_CLOUD_WEBHOOK_URL) {
+        box.innerHTML = '<p class="text-xs">খোঁজা হচ্ছে...</p>';
+        const reply = await callStore('track_order', { id: q.toUpperCase(), phone: qPhone });
+        if (!reply || reply.ok !== true) {
+          box.innerHTML = '<p class="text-xs text-red-700 font-semibold">এখন status আনা যাচ্ছে না। একটু পরে চেষ্টা করুন বা WhatsApp করুন।</p>';
+          return;
+        }
+        matches = reply.order ? [reply.order] : [];
+      }
       if (matches.length === 0) {
         box.innerHTML = `<p class="text-xs text-red-700 font-semibold">No order found matching "${escapeHtmlText(q)}".</p>`;
         return;
@@ -4570,9 +4529,9 @@ function getStoredAdminSecretKey() {
             <span class="font-mono font-bold text-olive">${escapeHtmlText(o.id)}</span>
             <span class="px-2.5 py-0.5 rounded-full bg-gold text-oliveDark font-bold text-[10px]">${escapeHtmlText(o.status)}</span>
           </div>
-          <p class="text-charcoal/80">${escapeHtmlText(o.customerName)} • ${o.items.length} item(s) • Due: ৳${Number(o.grandTotal).toLocaleString()}</p>
+          <p class="text-charcoal/80">${o.customerName ? escapeHtmlText(o.customerName) + ' • ' : ''}${(o.items || []).length} item(s) • Due: ৳${Number(o.grandTotal).toLocaleString()}</p>
           ${o.statusHistory ? `<div class="pt-1 border-t border-olive/10 space-y-1 text-[10px] text-charcoal/70">${o.statusHistory.map(h => `<div>• <strong>${escapeHtmlText(h.status)}</strong> — ${escapeHtmlText(h.at)}</div>`).join('')}</div>` : ''}
-          <button type="button" onclick="closeModal('order-tracker-modal'); openOrderReceiptById('${safeOrderId(o.id)}');" class="text-[11px] font-bold underline text-olive">View / Download Receipt</button>
+          ${storeState.orders.some(x => x.id === o.id) ? `<button type="button" onclick="closeModal('order-tracker-modal'); openOrderReceiptById('${safeOrderId(o.id)}');" class="text-[11px] font-bold underline text-olive">View / Download Receipt</button>` : ''}
         </div>
       `).join('');
     }
@@ -4664,7 +4623,7 @@ function getStoredAdminSecretKey() {
           <div class="p-5 rounded-2xl bg-creamLight border border-olive/15 shadow-sm space-y-2.5">
             <div class="flex items-center justify-between">
               <span class="text-goldDark text-xs font-bold tracking-wider">${stars}</span>
-              <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-900 text-[9px] font-bold">✓ Verified Buyer (${r.orderId})</span>
+              <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-900 text-[9px] font-bold">✓ Verified Buyer</span>
             </div>
             <p class="text-xs sm:text-sm text-charcoal/85 leading-relaxed">“${escapeHtmlText(r.comment)}”</p>
             <div class="pt-1 border-t border-olive/10 flex items-center justify-between text-[11px] font-bold text-olive">
@@ -4676,7 +4635,7 @@ function getStoredAdminSecretKey() {
       }).join('');
     }
 
-    function submitBuyerReview(e) {
+    async function submitBuyerReview(e) {
       e.preventDefault();
       const orderId = document.getElementById('rev-order-id').value.trim().toUpperCase();
       const rating = Number(document.getElementById('rev-rating').value || 5);
@@ -4688,13 +4647,13 @@ function getStoredAdminSecretKey() {
       const matchedOrder = (storeState.orders || []).find(
         o => String(o.id || '').trim().toUpperCase() === orderId
       );
-      if (!matchedOrder) {
+      if (!matchedOrder && !DEFAULT_CLOUD_WEBHOOK_URL) {
         showToast('দুঃখিত! এই Order ID-টি আমাদের রেকর্ড অনুযায়ী সঠিক নয়। রিসিট থেকে সঠিক Order ID দিন।', 'error');
         document.getElementById('rev-order-id')?.focus();
         return;
       }
 
-      if (matchedOrder.status === 'Cancelled') {
+      if (matchedOrder && matchedOrder.status === 'Cancelled') {
         showToast('বাতিলকৃত (Cancelled) অর্ডারের জন্য রিভিউ দেওয়া সম্ভব নয়।', 'error');
         return;
       }
@@ -4707,22 +4666,20 @@ function getStoredAdminSecretKey() {
         return;
       }
 
+      const review = { id: Date.now(), orderId, rating, buyerName, city, itemCode, comment, approved: false };
+      const form = e.target;
+      if (DEFAULT_CLOUD_WEBHOOK_URL) {
+        const reply = await callStore('new_review', { review });
+        if (!reply || reply.ok !== true) {
+          showToast(reply && reply.error === 'not found' ? 'এই Order ID পাওয়া যায়নি।' : 'রিভিউ পাঠানো যায়নি, পরে চেষ্টা করুন।', 'error');
+          return;
+        }
+      }
       storeState.reviews = storeState.reviews || [];
-      storeState.reviews.unshift({
-        id: Date.now(),
-        orderId,
-        verifiedOrder: true,
-        rating,
-        buyerName,
-        city,
-        itemCode,
-        comment,
-        approved: false
-      });
-      savePersistedState();
-      pushAtomicCloudEvent('new_review', { review: storeState.reviews[0] });
+      storeState.reviews.unshift(review);
+      savePersistedState(true);
       closeModal('review-submit-modal');
-      e.target.reset();
+      form.reset();
       showToast('ধন্যবাদ! আপনার ভেরিফায়েড অর্ডার রিভিউটি অ্যাপ্রুভালের জন্য পাঠানো হয়েছে।');
     }
 
@@ -4779,10 +4736,9 @@ function getStoredAdminSecretKey() {
         return;
       }
 
-      const matchedMod = (storeState.auth.moderators || []).find(
-        m => m.active !== false && m.user === user && m.passHash === passHash
-      );
-      if (matchedMod) {
+      const reply = DEFAULT_CLOUD_WEBHOOK_URL ? await callStore('staff_login', { user, pass }) : null;
+      if (reply && reply.ok === true) {
+        const matchedMod = reply.staff;
         failedLoginAttempts = 0;
         cooldownBanner.classList.add('hidden');
         currentSession = {
@@ -4790,8 +4746,10 @@ function getStoredAdminSecretKey() {
           id: matchedMod.id,
           name: matchedMod.name,
           user: matchedMod.user,
+          token: reply.token,
           perms: { ...matchedMod.perms }
         };
+        try { localStorage.setItem(STAFF_DEVICE_KEY, '1'); } catch (err) {}
         onStaffLoginSuccess();
         return;
       }
@@ -4806,12 +4764,24 @@ function getStoredAdminSecretKey() {
       }
     }
 
+    // customer details must not stay on a moderator's phone
+    function wipeStaffData() {
+      storeState.orders = [];
+      storeState.wholesaleLeads = [];
+      storeState.restockRequests = [];
+      storeState.reviews = (storeState.reviews || []).filter(r => r.approved);
+      try { localStorage.removeItem(STAFF_DEVICE_KEY); } catch (err) {}
+      savePersistedState(true);
+    }
+
     function onStaffLoginSuccess() {
       closeModal('staff-login-modal');
       document.getElementById('staff-login-pass').value = '';
       document.getElementById('header-staff-pill').classList.remove('hidden');
       document.getElementById('menu-staff-btn').textContent = `🔓 Open ${currentSession.name} Panel`;
       resetSessionInactivityTimer();
+      cloudAdminPulled = false;
+      lastAdminSnapshotAt = 0;
       if (getStoredAdminSecretKey()) syncWithCloudWebhook('pull', true);
       logStaffActivity('Logged into Staff Control Panel');
       if (currentSession.role === 'owner' && !storeState.auth.ownerPassChanged) {
@@ -4823,7 +4793,10 @@ function getStoredAdminSecretKey() {
 
     function logoutStaff(autoLocked = false) {
       if (currentSession) logStaffActivity(autoLocked ? 'Session auto-locked after 30 mins' : 'Logged out');
+      const wasModerator = currentSession && currentSession.role === 'moderator';
       currentSession = null;
+      cloudAdminPulled = false;
+      if (wasModerator) wipeStaffData();
       if (sessionTimerId) clearTimeout(sessionTimerId);
       document.getElementById('header-staff-pill').classList.add('hidden');
       document.getElementById('menu-staff-btn').textContent = '🔐 Staff Control Login (Owner / Mod)';
@@ -5015,6 +4988,7 @@ function getStoredAdminSecretKey() {
           return 'jacket';
         })()
       };
+      if (!editId) addedProductIds.push(payload.id);
 
       if (editId) {
         const idx = storeState.products.findIndex(p => p.id === Number(editId));
@@ -5093,6 +5067,7 @@ function getStoredAdminSecretKey() {
       }
       const item = storeState.products.find(p => p.id === id);
       storeState.products = storeState.products.filter(p => p.id !== id);
+      deletedProductIds.push(id);
       logStaffActivity(`Deleted product [${item ? item.code : id}]`);
       savePersistedState();
       renderProducts();
@@ -6172,108 +6147,75 @@ if (keyEl) keyEl.value = getStoredAdminSecretKey();
       showToast('Owner credentials updated & saved!');
     }
 
+    async function staffAdmin(action, staff) {
+      const adminKey = currentSession?.role === 'owner' ? getStoredAdminSecretKey() : '';
+      if (!adminKey) { showToast('Age Cloud tab e Admin Secret Key diye Pull korun.', 'error'); return false; }
+      const reply = await callStore(action, { adminKey, staff });
+      if (!reply || reply.ok !== true) {
+        showToast(`Staff save hoyni: ${(reply && reply.error) || 'network'}`, 'error');
+        return false;
+      }
+      serverStaff = reply.staff || [];
+      drawModeratorsList();
+      return true;
+    }
+
     async function addNewModeratorAccount(e) {
       e.preventDefault();
-      const name = document.getElementById('new-mod-name').value.trim();
-      const user = document.getElementById('new-mod-user').value.trim();
-      const pass = document.getElementById('new-mod-pass').value.trim();
-      if (user === storeState.auth.ownerUser || storeState.auth.moderators.some(m => m.user === user)) {
-        showToast('Username already exists!', 'error');
-        return;
-      }
-      const passHash = await hashSecret(pass);
-      storeState.auth.localCreds = true;
-      storeState.auth.moderators.push({
-        id: Date.now(),
-        name,
-        user,
-        passHash,
-        active: true,
-        perms: {
-          editProducts: document.getElementById('perm-edit-products').checked,
-          deleteProducts: document.getElementById('perm-delete-products').checked,
-          manageOrders: document.getElementById('perm-manage-orders').checked,
-          manageCommunity: document.getElementById('perm-manage-community').checked,
-          storyMaker: document.getElementById('perm-story-maker').checked
-        }
-      });
-      logStaffActivity(`Created Moderator account "${name}" (@${user})`);
-      savePersistedState();
-      e.target.reset();
-      renderModeratorsList();
-      showToast(`Moderator "${name}" created!`);
+      const form = e.target;
+      const val = id => document.getElementById(id).value.trim();
+      const on = id => document.getElementById(id).checked;
+      const staff = {
+        name: val('new-mod-name'), user: val('new-mod-user'), pass: val('new-mod-pass'), active: true,
+        perms: { editProducts: on('perm-edit-products'), deleteProducts: on('perm-delete-products'), manageOrders: on('perm-manage-orders'), manageCommunity: on('perm-manage-community'), storyMaker: on('perm-story-maker') }
+      };
+      if (staff.user === storeState.auth.ownerUser) { showToast('Username already exists!', 'error'); return; }
+      if (staff.pass.length < 8) { showToast('Password kompokkhe 8 okkhorer din.', 'error'); return; }
+      if (await staffAdmin('staff_save', staff)) { form.reset(); showToast(`Moderator "${staff.name}" created!`); }
+    }
+
+    function findStaff(modId) {
+      const m = serverStaff.find(x => x.id === modId);
+      return m ? { ...m, perms: { ...m.perms } } : null;
     }
 
     function toggleModeratorPermission(modId, permKey) {
-      const mod = storeState.auth.moderators.find(m => m.id === modId);
-      if (!mod) return;
-      storeState.auth.localCreds = true;
-      mod.perms[permKey] = !mod.perms[permKey];
-      logStaffActivity(`Updated permission "${permKey}" for @${mod.user}`);
-      savePersistedState();
-      renderModeratorsList();
-      showToast(`Updated permissions for ${mod.name}`);
+      const m = findStaff(modId);
+      if (!m) return;
+      m.perms[permKey] = !m.perms[permKey];
+      staffAdmin('staff_save', m);
     }
 
     function toggleModeratorActive(modId) {
-      const mod = storeState.auth.moderators.find(m => m.id === modId);
-      if (!mod) return;
-      storeState.auth.localCreds = true;
-      mod.active = mod.active === false ? true : false;
-      logStaffActivity(`${mod.active ? 'Enabled' : 'Disabled'} Moderator @${mod.user}`);
-      savePersistedState();
-      renderModeratorsList();
+      const m = findStaff(modId);
+      if (!m) return;
+      m.active = !m.active;
+      staffAdmin('staff_save', m);
     }
 
     async function editModeratorCredentials(modId) {
-      if (currentSession?.role !== 'owner') {
-        showToast('Shudhu Store Owner moderator-er username/password change korte parben.', 'error');
-        return;
-      }
-      const mod = (storeState.auth.moderators || []).find(m => m.id === modId);
-      if (!mod) return;
-
-      const newUsername = prompt(`"${mod.name}"-er notun Username likhun:`, mod.user);
-      if (newUsername === null) return;
-      const cleanUser = newUsername.trim();
-      if (!cleanUser) {
-        showToast('Username khali rakha jabe na!', 'error');
-        return;
-      }
-
-      const newPass = prompt(`"${cleanUser}"-er notun Password likhun (ager password rakhte chaile khali rakhun):`, '');
-      if (newPass === null) return;
-
-      mod.user = cleanUser;
-      if (newPass.trim().length > 0) {
-        if (newPass.trim().length < 4) {
-          showToast('Password kompokkhe 4 okkhorer hote hobe!', 'error');
-          return;
-        }
-        mod.passHash = await hashSecret(newPass.trim());
-        delete mod.pass;
-      }
-
-      logStaffActivity(`Updated credentials for moderator: ${mod.name} (@${cleanUser})`);
-      savePersistedState();
-      renderModeratorsList();
-      showToast(`Moderator "@${cleanUser}"-er username/password update hoyeche!`);
+      const m = findStaff(modId);
+      if (!m) return;
+      const user = prompt(`"${m.name}"-er notun Username likhun:`, m.user);
+      if (user === null) return;
+      const pass = prompt('Notun Password (8+ okkhor; ager ta rakhte khali rakhun):', '');
+      if (pass === null) return;
+      if (await staffAdmin('staff_save', { ...m, user: user.trim(), pass: pass.trim() })) showToast('Login update hoyeche.');
     }
 
     function deleteModeratorAccount(modId) {
       if (!confirm('Ei moderator account delete korben?')) return;
-      const target = (storeState.auth.moderators || []).find(m => m.id === modId);
-      storeState.auth.localCreds = true;
-      storeState.auth.moderators = storeState.auth.moderators.filter(m => m.id !== modId);
-      logStaffActivity(`Deleted moderator account${target ? ' @' + target.user : ''}`);
-      savePersistedState();
-      renderModeratorsList();
-      showToast('Moderator account deleted.');
+      staffAdmin('staff_delete', { id: modId });
     }
 
     function renderModeratorsList() {
+      drawModeratorsList();
+      if (currentSession?.role === 'owner' && getStoredAdminSecretKey()) staffAdmin('staff_list');
+    }
+
+    function drawModeratorsList() {
       const container = document.getElementById('moderators-list-container');
-      container.innerHTML = (storeState.auth.moderators || []).map(m => `
+      container.innerHTML = serverStaff.map(m => `
         <div class="p-3.5 rounded-2xl bg-cream border border-olive/15 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -6375,9 +6317,14 @@ if (keyEl) keyEl.value = getStoredAdminSecretKey();
 }
 
 let cloudAdminPulled = false;
+let lastAdminSnapshotAt = 0;
+const deletedProductIds = [];
+const addedProductIds = [];
+const STAFF_DEVICE_KEY = 'tbb_staff_device';
+let serverStaff = [];
 async function syncWithCloudWebhook(mode = 'pull', silent = false) {
   const keyInput = document.getElementById('staff-cloud-admin-key');
-  if (keyInput && keyInput.value.trim()) {
+  if (keyInput && keyInput.value.trim() && currentSession?.role === 'owner') {
     localStorage.setItem(ADMIN_SECRET_STORAGE_KEY, keyInput.value.trim());
   }
 
@@ -6407,12 +6354,14 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
         if (!silent) showToast('Enter Admin Secret Key first to push changes!');
         return;
       }
-      await fetch(url, {
+      const pushRes = await fetch(url, {
         method: 'POST',
-        mode: 'no-cors',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
           event: 'FULL_STATE_PUSH',
+          basedOn: lastAdminSnapshotAt,
+          deletedProductIds,
+          addedProductIds,
           adminKey: adminKey,
           state: buildPublicSnapshot(),
           products: storeState.products,
@@ -6425,6 +6374,8 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
           restockRequests: storeState.restockRequests
         })
       });
+      const pushData = await pushRes.json();
+      if (!pushData || pushData.ok !== true) throw new Error((pushData && pushData.error) || 'push failed');
     } else {
       let res;
       if (adminKey) {
@@ -6439,7 +6390,7 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
       }
       const remote = await res.json();
       if (remote && remote.error) throw new Error(remote.error);
-      if (adminKey) cloudAdminPulled = true;
+      if (adminKey) { cloudAdminPulled = true; lastAdminSnapshotAt = Number(remote.snapshotAt) || 0; }
       const incoming = (remote && remote.state) ? remote.state : remote;
 
       if (incoming && Array.isArray(incoming.products) && (incoming.products.length > 0 || incoming.initialized === true)) {
@@ -6470,7 +6421,8 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
       if (currentSession && Array.isArray(incoming.orders)) {
         const ordMap = new Map((storeState.orders || []).map(o => [o.id, o]));
         incoming.orders.forEach(o => {
-          if (!ordMap.has(o.id)) ordMap.set(o.id, o);
+          const mine = ordMap.get(o.id);
+          if (!mine || (o.statusHistory || []).length >= (mine.statusHistory || []).length) ordMap.set(o.id, o);
         });
         storeState.orders = Array.from(ordMap.values()).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
       }
@@ -6493,7 +6445,7 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
       }
       const prevBagLen = bag.length;
       bag = bag
-        .map(bItem => storeState.products.find(p => p.id === bItem.id) ? bItem : null)
+        .map(bItem => storeState.products.find(p => p.id === bItem.id && !p.soldOut))
         .filter(Boolean);
       if (bag.length !== prevBagLen) {
         saveCustomerSessionLists();
@@ -6517,7 +6469,7 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
     if (!silent) showToast(`Cloud ${mode === 'push' ? 'push' : 'sync'} completed!`);
   } catch (err) {
     console.error('Cloud sync error:', err);
-    if (!silent) showToast('Cloud webhook request failed — verify CORS / URL.');
+    if (!silent || mode === 'push') showToast(mode === 'push' ? '⚠ Cloud e save hoyni. Sync abar korun.' : 'Cloud webhook request failed — verify CORS / URL.', 'error');
   }
 }
 
@@ -6644,6 +6596,26 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
         return !!(data && data.ok === true);
       } catch (err) {
         return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function callStore(action, payload) {
+      const url = (storeState.cloudSync?.webhookUrl || DEFAULT_CLOUD_WEBHOOK_URL || '').trim();
+      if (!url) return null;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 30000);
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action, ...payload }),
+          signal: ctrl.signal
+        });
+        return await res.json();
+      } catch (err) {
+        return null;
       } finally {
         clearTimeout(timer);
       }
@@ -6823,7 +6795,7 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
         step1Desc: 'Match flat chest & length in inches with your favorite jacket.',
         step2Title: 'Add to Order Bag',
         step3Title: 'WhatsApp or COD',
-        step3Desc: '1-click WhatsApp order or instant Cash on Delivery with PNG receipt.',
+        step3Desc: 'Order on the website (delivery advance + Cash on Delivery) or message us on WhatsApp.',
         revEyebrow: 'Community & Social Proof',
         revTitle: 'Spotted in Bengal Bale & Reviews',
         writeRevBtn: '✍ Write a Verified Review',
@@ -7021,6 +6993,7 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
     let socialProofDismissed = false;
 
     function getSocialProofEntries() {
+      return [];
       const entries = [];
       const activeIds = new Set((storeState.products || []).map(p => p.id));
       (storeState.orders || []).filter(o => o.status !== 'Cancelled').slice(0, 6).forEach(o => {
@@ -7276,6 +7249,7 @@ async function syncWithCloudWebhook(mode = 'pull', silent = false) {
       }
 
       loadPersistedState();
+      if (localStorage.getItem(STAFF_DEVICE_KEY)) wipeStaffData();
       await ensureAuthHashesInitialized();
       loadRecentlyViewed();
       applyBrandingAndTheme();
